@@ -79,43 +79,27 @@ class SheetsTracker:
             print(f"[SheetsTracker Error] Append failed: {e}")
             return False
 
-    def get_queued_jobs(self) -> list[dict]:
+    def get_queued_jobs(self, platform: str | None = None) -> list[dict]:
         """
-        Retrieves all jobs with status == 'QUEUED'.
+        Retrieves all jobs with status == 'QUEUED', optionally filtered by platform.
         """
-        if not self.sheet and not self.connect():
-            return []
+        return self.get_pending_jobs(
+            platform=platform,
+            include_auth=False,
+            include_manual=False,
+            include_queued=True,
+        )
 
-        try:
-            records = self.sheet.get_all_records()
-            queued = []
-            for idx, r in enumerate(records, start=2): # row index in sheet
-                if r.get("status") == "QUEUED":
-                    r["_row_number"] = idx
-                    queued.append(r)
-            return queued
-        except Exception as e:
-            print(f"[SheetsTracker Error] Failed reading queued jobs: {e}")
-            return []
-
-    def get_manual_review_jobs(self) -> list[dict]:
+    def get_manual_review_jobs(self, platform: str | None = None) -> list[dict]:
         """
-        Retrieves all jobs with status == 'MANUAL_REVIEW'.
+        Retrieves all jobs with status == 'MANUAL_REVIEW', optionally filtered by platform.
         """
-        if not self.sheet and not self.connect():
-            return []
-
-        try:
-            records = self.sheet.get_all_records()
-            manual = []
-            for idx, r in enumerate(records, start=2):
-                if r.get("status") == "MANUAL_REVIEW":
-                    r["_row_number"] = idx
-                    manual.append(r)
-            return manual
-        except Exception as e:
-            print(f"[SheetsTracker Error] Failed reading manual review jobs: {e}")
-            return []
+        return self.get_pending_jobs(
+            platform=platform,
+            include_auth=False,
+            include_manual=True,
+            include_queued=False,
+        )
 
     def get_pending_jobs(self, platform: str | None = None, include_auth: bool = True, include_manual: bool = True, include_queued: bool = True) -> list[dict]:
         """
@@ -132,6 +116,10 @@ class SheetsTracker:
         if include_manual:
             target_statuses.add("MANUAL_REVIEW")
 
+        target_platform = platform.strip().lower() if platform else None
+        if target_platform == "all":
+            target_platform = None
+
         try:
             records = self.sheet.get_all_records()
             pending = []
@@ -139,7 +127,7 @@ class SheetsTracker:
                 st = str(r.get("status", "")).strip()
                 plat = str(r.get("platform", "")).strip().lower()
                 if st in target_statuses:
-                    if platform and platform.lower() != "all" and plat != platform.lower():
+                    if target_platform and plat != target_platform:
                         continue
                     r["_row_number"] = idx
                     pending.append(r)

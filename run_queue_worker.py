@@ -51,6 +51,75 @@ def resolve_amazon_apply_url(job_id_clean: str, raw_url: str = "") -> str:
         return raw_url
     return f"https://account.amazon.jobs/jobs/{job_id_clean}/apply"
 
+def select_due_jobs(sheets: SheetsTracker, args, now_utc: datetime | None = None) -> list[dict]:
+    """
+    Selects eligible jobs from Google Sheets based on CLI flags.
+    Always applies the --platform filter BEFORE slicing with [:args.limit].
+    """
+    if now_utc is None:
+        now_utc = datetime.now(timezone.utc)
+
+    raw_platform = (getattr(args, "platform", None) or "all").strip()
+    target_platform = None if raw_platform.lower() == "all" else raw_platform.lower()
+
+    due_jobs = []
+    apply_limit_slice = True
+
+    if args.row:
+        single_job = sheets.get_job_by_row(args.row)
+        if not single_job:
+            print(f"❌ Could not find valid record at Row #{args.row}")
+            return []
+        due_jobs = [single_job]
+        apply_limit_slice = False
+    elif args.all_pending or (
+        target_platform == "amazon"
+        and not (args.retry_manual or args.retry_auth or args.now)
+    ):
+        due_jobs = sheets.get_pending_jobs(
+            platform=target_platform,
+            include_auth=True,
+            include_manual=True,
+            include_queued=True,
+        )
+    elif args.retry_manual:
+        due_jobs = sheets.get_manual_review_jobs(platform=target_platform)
+    elif args.retry_auth:
+        due_jobs = sheets.get_pending_jobs(
+            platform=target_platform,
+            include_auth=True,
+            include_manual=False,
+            include_queued=False,
+        )
+    elif args.now:
+        due_jobs = sheets.get_queued_jobs(platform=target_platform)
+    else:
+        queued_jobs = sheets.get_queued_jobs(platform=target_platform)
+        for job in queued_jobs:
+            sched_str = job.get("scheduled_utc")
+            if not sched_str:
+                continue
+            try:
+                sched_dt = datetime.strptime(str(sched_str), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                if sched_dt <= now_utc:
+                    due_jobs.append(job)
+            except Exception as e:
+                print(f"[Worker Warning] Could not parse scheduled_utc '{sched_str}': {e}")
+        apply_limit_slice = False
+
+    # Filter by platform before slicing to --limit (defensive safeguard)
+    if target_platform:
+        due_jobs = [
+            j for j in due_jobs
+            if str(j.get("platform", "")).strip().lower() == target_platform
+        ]
+
+    if apply_limit_slice and args.limit is not None:
+        due_jobs = due_jobs[:max(0, args.limit)]
+
+    return due_jobs
+
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(description="Queue Worker for Automated Job Applications")
@@ -76,6 +145,8 @@ def main():
         print(f"🔑 [RETRY AUTH MODE] Targeting jobs marked as AUTH_REQUIRED (Platform: {args.platform})")
     elif args.now:
         print(f"⚡ [IMMEDIATE MODE ENABLED] Bypassing scheduled_utc filter (Platform: {args.platform}).")
+    elif args.platform.strip().lower() == "amazon":
+        print(f"⚡ [ALL PENDING MODE] Targeting all pending jobs (Platform: {args.platform})")
     print("=" * 60)
 
     # 1. Load decrypted env in RAM & Config
@@ -87,51 +158,8 @@ def main():
     sheets = SheetsTracker()
     now_utc = datetime.now(timezone.utc)
 
-    # Select target jobs
-    due_jobs = []
-    if args.row:
-        single_job = sheets.get_job_by_row(args.row)
-        if single_job:
-            due_jobs = [single_job]
-        else:
-            print(f"❌ Could not find valid record at Row #{args.row}")
-            return
-    elif args.all_pending or args.platform.lower() == "amazon":
-        due_jobs = sheets.get_pending_jobs(
-            platform=args.platform if args.platform != "all" else None,
-            include_auth=True,
-            include_manual=True,
-            include_queued=True
-        )[:args.limit]
-    elif args.retry_manual:
-        manual_jobs = sheets.get_manual_review_jobs()
-        due_jobs = manual_jobs[:args.limit]
-    elif args.retry_auth:
-        due_jobs = sheets.get_pending_jobs(
-            platform=args.platform if args.platform != "all" else None,
-            include_auth=True,
-            include_manual=False,
-            include_queued=False
-        )[:args.limit]
-    elif args.now:
-        queued_jobs = sheets.get_queued_jobs()
-        due_jobs = queued_jobs[:args.limit]
-    else:
-        queued_jobs = sheets.get_queued_jobs()
-        for job in queued_jobs:
-            sched_str = job.get("scheduled_utc")
-            if not sched_str:
-                continue
-            try:
-                sched_dt = datetime.strptime(str(sched_str), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-                if sched_dt <= now_utc:
-                    due_jobs.append(job)
-            except Exception as e:
-                print(f"[Worker Warning] Could not parse scheduled_utc '{sched_str}': {e}")
-
-    # Optional filter by platform if not already filtered
-    if args.platform and args.platform.lower() != "all":
-        due_jobs = [j for j in due_jobs if str(j.get("platform", "")).lower() == args.platform.lower()]
+    # Select target jobs (filtered by platform before applying --limit)
+    due_jobs = select_due_jobs(sheets, args, now_utc=now_utc)
 
     if not due_jobs:
         print("💤 No queued or eligible jobs due for execution. Exiting clean.")
