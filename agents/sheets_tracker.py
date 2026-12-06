@@ -1,6 +1,6 @@
 import os
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import gspread
 from google.oauth2.service_account import Credentials
 
@@ -174,6 +174,51 @@ class SheetsTracker:
         except Exception as e:
             print(f"[SheetsTracker Error] Update cell failed: {e}")
             return False
+
+    @staticmethod
+    def _parse_utc_date(raw_value) -> date | None:
+        text = str(raw_value or "").strip()
+        if not text:
+            return None
+        iso_candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+        try:
+            dt = datetime.fromisoformat(iso_candidate)
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(timezone.utc)
+            return dt.date()
+        except ValueError:
+            pass
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S", "%Y-%m-%d", "%Y/%m/%d"):
+            try:
+                return datetime.strptime(text, fmt).date()
+            except ValueError:
+                continue
+        return None
+
+    def get_today_applied_count(self, now_utc: datetime | None = None) -> int:
+        """
+        Returns the count of applications whose applied_at timestamp falls on today's UTC date.
+        """
+        if not self.sheet and not self.connect():
+            return 0
+
+        if now_utc is None:
+            now_utc = datetime.now(timezone.utc)
+        elif now_utc.tzinfo is not None:
+            now_utc = now_utc.astimezone(timezone.utc)
+        today_utc = now_utc.date()
+
+        try:
+            records = self.sheet.get_all_records()
+            count = 0
+            for r in records:
+                applied_date = self._parse_utc_date(r.get("applied_at"))
+                if applied_date == today_utc:
+                    count += 1
+            return count
+        except Exception as e:
+            print(f"[SheetsTracker Error] Failed counting today's applications: {e}")
+            return 0
 
     def get_active_google_applications_count(self) -> int:
         """

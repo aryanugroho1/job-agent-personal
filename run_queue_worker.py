@@ -51,7 +51,24 @@ def resolve_amazon_apply_url(job_id_clean: str, raw_url: str = "") -> str:
         return raw_url
     return f"https://account.amazon.jobs/jobs/{job_id_clean}/apply"
 
-def select_due_jobs(sheets: SheetsTracker, args, now_utc: datetime | None = None) -> list[dict]:
+def compute_run_limit(args, applied_today: int, daily_cap: int = MAX_DAILY_APPLICATIONS) -> int:
+    """
+    Computes the remaining application budget for this run so total daily
+    submissions (UTC) never exceed daily_cap across hourly worker invocations.
+    """
+    remaining_budget = max(0, daily_cap - max(0, applied_today))
+    if getattr(args, "row", None):
+        return 1
+    requested_limit = max(0, args.limit) if args.limit is not None else remaining_budget
+    return min(requested_limit, remaining_budget)
+
+
+def select_due_jobs(
+    sheets: SheetsTracker,
+    args,
+    now_utc: datetime | None = None,
+    max_limit: int | None = None,
+) -> list[dict]:
     """
     Selects eligible jobs from Google Sheets based on CLI flags.
     Always applies the --platform filter BEFORE slicing with [:args.limit].
@@ -114,8 +131,9 @@ def select_due_jobs(sheets: SheetsTracker, args, now_utc: datetime | None = None
             if str(j.get("platform", "")).strip().lower() == target_platform
         ]
 
-    if apply_limit_slice and args.limit is not None:
-        due_jobs = due_jobs[:max(0, args.limit)]
+    slice_limit = args.limit if max_limit is None else max_limit
+    if apply_limit_slice and slice_limit is not None:
+        due_jobs = due_jobs[:max(0, slice_limit)]
 
     return due_jobs
 
@@ -154,18 +172,30 @@ def main():
     with open("config/settings.yaml", "r") as f:
         settings = yaml.safe_load(f)
 
-    # 2. Query Google Sheets queue
+    # 2. Query Google Sheets queue & enforce daily UTC application budget
     sheets = SheetsTracker()
     now_utc = datetime.now(timezone.utc)
 
-    # Select target jobs (filtered by platform before applying --limit)
-    due_jobs = select_due_jobs(sheets, args, now_utc=now_utc)
+    daily_cap = int(settings.get("safety", {}).get("max_daily_applications", MAX_DAILY_APPLICATIONS))
+    applied_today = sheets.get_today_applied_count(now_utc=now_utc)
+    remaining_daily_budget = max(0, daily_cap - applied_today)
+    max_exec_limit = compute_run_limit(args, applied_today=applied_today, daily_cap=daily_cap)
+
+    print(f"📊 Daily budget (UTC): {applied_today}/{daily_cap} applied today | {remaining_daily_budget} remaining.")
+    if args.row and remaining_daily_budget == 0:
+        print(f"⚠️ Daily cap ({daily_cap}) already reached today, proceeding only because --row #{args.row} was explicitly specified.")
+    elif max_exec_limit <= 0:
+        print(f"🛑 Daily application cap reached ({applied_today}/{daily_cap} applied today UTC). Exiting clean.")
+        return
+
+    # Select target jobs (filtered by platform before applying remaining budget)
+    due_jobs = select_due_jobs(sheets, args, now_utc=now_utc, max_limit=max_exec_limit)
 
     if not due_jobs:
         print("💤 No queued or eligible jobs due for execution. Exiting clean.")
         return
 
-    print(f"🎯 Found {len(due_jobs)} jobs ready for application.")
+    print(f"🎯 Found {len(due_jobs)} jobs ready for application (run limit: {max_exec_limit}).")
 
     # 3. Process jobs with Playwright (1 tab sequentially)
     with sync_playwright() as p:
@@ -199,10 +229,9 @@ def main():
         amazon_applier = AmazonApplier(context, auto_submit=args.auto_submit)
         google_applier = GoogleApplier(context, auto_submit=args.auto_submit)
 
-        max_exec_limit = args.limit
         for job in due_jobs:
             if applied_count >= max_exec_limit:
-                print(f"🛑 Execution limit of {max_exec_limit} applications reached. Stopping run.")
+                print(f"🛑 Execution limit of {max_exec_limit} applications reached ({applied_today + applied_count}/{daily_cap} today UTC). Stopping run.")
                 break
 
             platform = str(job.get("platform", "LinkedIn")).lower()
